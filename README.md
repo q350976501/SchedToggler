@@ -21,6 +21,7 @@
 | Decky Loader | 已安装并正常运行 |
 | 较新的 SteamOS | 系统需自带 `steamosctl` 且支持 `set-cpu-scheduler`。桌面终端执行 `steamosctl get-available-cpu-schedulers`，输出包含 `lavd` 即可（LAVD 支持自 SteamOS 3.8 起） |
 | root 权限 | **无需配置 sudoers**。`plugin.json` 声明了 `root` flag，Decky 会以 root 运行插件后端 |
+| 用户会话总线 | `steamosctl` 内部连的是**用户会话总线**（`Connection::session()`），不是系统总线。插件会自动定位 `/run/user/<uid>/bus`，并以桌面用户身份执行命令 |
 | 不要与 CryoUtilities 的 LAVD 调度同时启用 | 两边会互相覆盖 |
 
 未拿到 root 时，插件会退化为 `sudo -n steamosctl …`：配了免密 sudo 就照常工作，没配则**立即**报「权限不足」，不会卡住等密码。
@@ -74,6 +75,7 @@ python tools/package.py          # 生成 ../SchedToggler.zip
   ```
   注意恢复值是 `none`，不是 `default`。
 - **面板显示「不可用」**：按提示原文处理。多半是 SteamOS 版本太旧，`steamosctl` 不带 `cpu-scheduler` 子命令。
+- **`Error: I/O error: No such file or directory (os error 2)`**：`steamosctl` 连不上用户会话总线。从插件后端（root）直接调用它会丢掉桌面用户的总线环境变量。本版本已修复：自动找到 `/run/user/<uid>/bus`，并用 `sudo -u deck env DBUS_SESSION_BUS_ADDRESS=…` 执行。若仍出现，在桌面终端确认 `echo $DBUS_SESSION_BUS_ADDRESS` 与 `ls -l /run/user/1000/bus`，并确认 `systemctl --user status steamos-manager` 正常。
 - **提示「权限不足」**：说明后端没拿到 root。确认 `plugin.json` 的 `flags` 含 `"root"` 后重装插件，或配置免密 sudo。
 
 ## 验证状态
@@ -81,15 +83,16 @@ python tools/package.py          # 生成 ../SchedToggler.zip
 | 项目 | 状态 |
 |---|---|
 | 前端类型检查、`@decky/rollup` 构建 | 通过 |
-| 后端逻辑（21 个离线测试，使用假的 `steamosctl` / `sudo` / `/proc`） | 通过 |
+| 后端逻辑（24 个离线测试，使用假的 `steamosctl` / `sudo` / `/proc` / 会话总线） | 通过 |
 | zip 结构、`plugin.json` 字段 | 按 Decky Loader 源码逐项核对 |
-| **真机运行** | **未验证**（手头没有 Steam Deck） |
+| 真机面板加载 | 已确认（用户截图），并据此修复了会话总线导致的读取失败 |
+| **真机切换与自动切换** | **本版本待复测** |
 
-真机上最可能出问题的三点，出现问题时它们最可能是原因：
+真机上仍需复测的三点：
 
-1. `steamosctl get-cpu-scheduler` 的实际输出。代码按「一行一个名字、取值在 `get-available-cpu-schedulers` 列表里」解析，并做了容错。
-2. Proton 检测依赖容器入口进程（`pressure-vessel-wrap` 或 `_v2-entry-point` 等）的环境变量 `STEAM_COMPAT_APP_ID` / `SteamAppId`。
-3. 手动切换在重启后是否保持，取决于 SteamOS 自身，本插件不介入。
+1. 会话总线修复后，面板能否正确读出调度器并成功切换。
+2. `steamosctl get-cpu-scheduler` 的实际输出。代码按「一行一个名字、取值在 `get-available-cpu-schedulers` 列表里」解析，并做了容错。
+3. Proton 检测依赖容器入口进程（`pressure-vessel-wrap` 或 `_v2-entry-point` 等）的环境变量 `STEAM_COMPAT_APP_ID` / `SteamAppId`。
 
 ## 开发
 
