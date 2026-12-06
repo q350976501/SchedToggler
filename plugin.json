@@ -1,0 +1,10 @@
+{
+  "name": "SchedToggler",
+  "author": "Custom",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["Performance", "Utility"],
+    "description": "SteamOS LAVD 调度切换，调用官方 steamosctl（支持 Proton 游戏自动切换）"
+  }
+}
