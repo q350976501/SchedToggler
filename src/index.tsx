@@ -137,7 +137,8 @@ function Content() {
             }
             focusable={false}
           >
-            {schedulerLabel(s?.scheduler ?? null)}
+            {/* null 状态要区分「还没读到」和「读取失败」，否则错误时一直停在「读取中…」 */}
+            {s ? (s.scheduler ? schedulerLabel(s.scheduler) : "读取失败") : "读取中…"}
           </Field>
         </PanelSectionRow>
 
