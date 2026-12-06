@@ -205,7 +205,9 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
         state = await plugin.toggle_scheduler()
         elapsed = time.monotonic() - started
 
-        self.assertLess(elapsed, 3.0)
+        # Windows 上每次启动假 steamosctl/sudo 约 0.4 秒，本用例会调用 9 次；
+        # 这里只要确认没有卡在等密码即可（真等密码会撞到 CMD_TIMEOUT=12 秒）。
+        self.assertLess(elapsed, 8.0)
         self.assertIn("权限不足", state["message"])
         self.assertFalse(state["is_lavd"])
         self.assertEqual(state["euid"], 1000)
@@ -448,6 +450,56 @@ class BackendTest(unittest.IsolatedAsyncioTestCase):
         await self.start_game(plugin, appid=222)
         self.assertEqual(self.system_scheduler(), "lavd")
         self.assertEqual(plugin._saved_scheduler, "none")
+    async def test_session_bus_env_injected_for_deck_user(self) -> None:
+        """steamosctl 只连用户会话总线：后端为桌面用户时必须补上总线环境变量。"""
+        run = self.tmp / "run"
+        bus = run / "1000" / "bus"
+        bus.parent.mkdir(parents=True)
+        bus.write_text("")  # 测试替身只检查 socket 路径存在
+
+        self.set_uid(1000)
+        with mock.patch.object(self.main, "RUN_USER_ROOT", str(run)), \
+             mock.patch.dict(os.environ, {"FAKE_REQUIRE_DBUS": "1", "DBUS_SESSION_BUS_ADDRESS": ""}):
+            plugin = await self.new_plugin()
+            state = await plugin.get_state()
+
+        self.assertEqual(state["scheduler"], "none", state)
+        self.assertIsNone(state["error"], state)
+
+    def test_root_runs_steamosctl_as_session_user_with_bus_env(self) -> None:
+        """root 后端要通过 sudo -u 切到桌面用户，并把会话总线地址传进去。"""
+        run = self.tmp / "run"
+        bus = run / "1000" / "bus"
+        bus.parent.mkdir(parents=True)
+        bus.write_text("")
+
+        with mock.patch.object(self.main, "RUN_USER_ROOT", str(run)), \
+             mock.patch.object(self.main, "_euid", return_value=0), \
+             mock.patch.object(self.main, "_user_name", return_value="deck"), \
+             mock.patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": ""}):
+            built = self.Plugin._build_cmd(("get-cpu-scheduler",), False)
+
+        self.assertIsNotNone(built)
+        cmd, env = built  # type: ignore[misc]
+        self.assertEqual(cmd[1:4], ["-n", "-u", "deck"])
+        self.assertEqual(cmd[4], "env")
+        self.assertIn(f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}", cmd)
+        self.assertIn(f"XDG_RUNTIME_DIR={bus.parent}", cmd)
+        self.assertEqual(cmd[-1], "get-cpu-scheduler")
+        self.assertIsNone(env)
+
+    async def test_missing_session_bus_gives_actionable_error(self) -> None:
+        """没有会话总线时，ENOENT 要翻译成可操作的提示，而不是甩原始英文报错。"""
+        run = self.tmp / "run"
+        run.mkdir()
+
+        with mock.patch.object(self.main, "RUN_USER_ROOT", str(run)), \
+             mock.patch.dict(os.environ, {"FAKE_REQUIRE_DBUS": "1", "DBUS_SESSION_BUS_ADDRESS": ""}):
+            plugin = await self.new_plugin()
+            state = await plugin.get_state()
+
+        self.assertIn("无法连接 SteamOS 用户会话总线", state["error"] or "")
+        self.assertIsNone(state["scheduler"])
 
 
 if __name__ == "__main__":
