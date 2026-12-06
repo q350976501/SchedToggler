@@ -24,6 +24,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import decky
 
+try:
+    import pwd  # POSIX 专有；开发机（Windows）上没有
+except ImportError:  # pragma: no cover
+    pwd = None  # type: ignore[assignment]
+
 LAVD = "lavd"
 STOCK = "none"  # steamosctl 用来恢复官方默认调度器的参数值
 
@@ -41,7 +46,9 @@ UNLOAD_TIMEOUT = 4     # _unload 内的调用超时，必须小于 loader 的 5 
 DETECT_TIMEOUT = 45    # 游戏启动后最多等这么久让 Proton 容器进程出现
 DETECT_INTERVAL = 2    # 轮询间隔
 
-PROC_ROOT = "/proc"   # 进程信息目录（测试时可替换）
+PROC_ROOT = "/proc"         # 进程信息目录（测试时可替换）
+RUN_USER_ROOT = "/run/user"  # systemd 用户会话总线所在目录（测试时可替换）
+SESSION_USERS = ("deck", "steamos")  # SteamOS 桌面用户，优先 deck
 
 
 def _euid() -> int:
@@ -59,6 +66,51 @@ def _steamosctl_path() -> Optional[str]:
         return found
     fallback = "/usr/bin/steamosctl"
     return fallback if os.path.exists(fallback) else None
+
+
+def _user_name(uid: int) -> Optional[str]:
+    """uid -> 用户名；系统里查不到就返回 None。"""
+    if pwd is None:
+        return None
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except (KeyError, OverflowError):
+        return None
+
+
+def _session_bus() -> Optional[Tuple[int, str]]:
+    """找到桌面用户的会话总线 socket，返回 (uid, path)。
+
+    steamosctl 源码里是 `Connection::session()`，只连用户会话总线。Decky 后端以 root
+    运行时没有 DBUS_SESSION_BUS_ADDRESS，直接调用会报 ENOENT（截图里那个错误）。
+    """
+    addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if addr.startswith("unix:path="):
+        path = addr[len("unix:path="):].split(",", 1)[0]
+        if os.path.exists(path):
+            return _euid(), path
+
+    candidates: List[int] = []
+    if pwd is not None:
+        for name in SESSION_USERS:
+            try:
+                candidates.append(pwd.getpwnam(name).pw_uid)
+            except KeyError:
+                pass
+    try:
+        for entry in os.listdir(RUN_USER_ROOT):
+            if entry.isdigit():
+                candidates.append(int(entry))
+    except OSError:
+        pass
+
+    for uid in dict.fromkeys(candidates):
+        if uid <= 0:
+            continue
+        path = os.path.join(RUN_USER_ROOT, str(uid), "bus")
+        if os.path.exists(path):
+            return uid, path
+    return None
 
 
 def _label(name: Optional[str]) -> str:
@@ -95,8 +147,9 @@ class Plugin:
         # 上次运行如果被强杀，可能留下"已经切到 LAVD 却没人恢复"的状态，这里只记录日志，不擅自改
         rc, out, err = await self._query("get-cpu-scheduler")
         decky.logger.info(
-            "SchedToggler started (uid=%s, steamosctl=%s, scheduler=%s%s)",
-            _euid(), _steamosctl_path(), out or "?", f", err={err}" if rc else "",
+            "SchedToggler started (uid=%s, steamosctl=%s, bus=%s, scheduler=%s%s)",
+            _euid(), _steamosctl_path(), _session_bus(), out or "?",
+            f", err={err}" if rc else "",
         )
 
     async def _unload(self) -> None:
@@ -118,24 +171,54 @@ class Plugin:
     # ------------------------------------------------------------ steamosctl 封装
 
     @staticmethod
-    def _build_cmd(args: Tuple[str, ...], privileged: bool) -> Optional[List[str]]:
+    def _build_cmd(
+        args: Tuple[str, ...], privileged: bool
+    ) -> Optional[Tuple[List[str], Optional[Dict[str, str]]]]:
         exe = _steamosctl_path()
         if exe is None:
             return None
+
+        bus = _session_bus()
+        if bus is not None:
+            uid, path = bus
+            address = f"unix:path={path}"
+            runtime = os.path.join(RUN_USER_ROOT, str(uid))
+            if _euid() == 0:
+                # 以会话用户身份调用：steamos-manager 公开接口在用户总线上，提权由它自己的
+                # root 助手完成。root 用 sudo -u 不需要密码；env 把总线地址带过去。
+                sudo = shutil.which("sudo") or "sudo"
+                prefix = [sudo, "-n"]
+                name = _user_name(uid)
+                if name:
+                    prefix += ["-u", name]
+                return prefix + [
+                    "env",
+                    f"DBUS_SESSION_BUS_ADDRESS={address}",
+                    f"XDG_RUNTIME_DIR={runtime}",
+                    exe, *args,
+                ], None
+            # 后端本身就是桌面用户：补上环境变量即可
+            env = dict(os.environ)
+            env["DBUS_SESSION_BUS_ADDRESS"] = address
+            env["XDG_RUNTIME_DIR"] = runtime
+            return [exe, *args], env
+
         cmd = [exe, *args]
         if privileged and _euid() != 0:
             # 后端没拿到 root：走非交互 sudo。-n 保证没有免密规则时立刻失败，而不是卡住等密码
             sudo = shutil.which("sudo") or "sudo"
             cmd = [sudo, "-n", exe, *args]
-        return cmd
+        return cmd, None
 
     async def _ctl(self, *args: str, privileged: bool = False) -> Tuple[int, str, str]:
-        cmd = self._build_cmd(args, privileged)
-        if cmd is None:
+        built = self._build_cmd(args, privileged)
+        if built is None:
             return 127, "", "steamosctl not found"
+        cmd, env = built
         try:
             proc = await asyncio.to_thread(
-                subprocess.run, cmd, capture_output=True, text=True, timeout=CMD_TIMEOUT
+                subprocess.run, cmd, capture_output=True, text=True,
+                timeout=CMD_TIMEOUT, env=env,
             )
         except subprocess.TimeoutExpired:
             return 124, "", "steamosctl timed out"
@@ -145,11 +228,14 @@ class Plugin:
 
     def _ctl_sync(self, *args: str) -> Tuple[int, str, str]:
         """同步版本，仅用于 _unload（它必须在 loader 强杀前返回）。"""
-        cmd = self._build_cmd(args, privileged=True)
-        if cmd is None:
+        built = self._build_cmd(args, privileged=True)
+        if built is None:
             return 127, "", "steamosctl not found"
+        cmd, env = built
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=UNLOAD_TIMEOUT)
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=UNLOAD_TIMEOUT, env=env
+            )
         except subprocess.TimeoutExpired:
             return 124, "", "steamosctl timed out"
         return proc.returncode or 0, (proc.stdout or "").strip(), (proc.stderr or "").strip()
@@ -176,6 +262,13 @@ class Plugin:
             return "当前 SteamOS 的 steamosctl 不支持该命令（需要自带 LAVD 支持的新版系统）"
         if "timed out" in e:
             return "steamosctl 响应超时，steamos-manager 可能未运行"
+        if "no such file or directory" in e and (
+            "i/o error" in e or "dbus" in e or "bus" in e
+        ):
+            return (
+                "无法连接 SteamOS 用户会话总线：请确认已登录桌面会话，"
+                "且 /run/user/<你的UID>/bus 存在（可从桌面终端运行 steamosctl 验证）"
+            )
         return err or "steamosctl 执行失败"
 
     # ----------------------------------------------------------------- 状态读写
